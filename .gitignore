@@ -5,3 +5,12 @@ benchmark/index/
 quiet-output-kit.zip
 *.sqlite
 *.sqlite-*
+node_modules/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+.DS_Store
+Thumbs.db

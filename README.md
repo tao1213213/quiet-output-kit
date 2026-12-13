@@ -3,6 +3,8 @@
 受 [context-mode](https://github.com/mksglu/context-mode) 核心思路启发的 MiniMax Code 插件独立实现：工具输出不进对话，完整内容进入本机 SQLite FTS5 索引，对话只保留摘要与按需检索片段。
 
 > 本项目没有复制、翻译或继承 context-mode 源码，与其原项目无代码继承关系。原项目采用 ELv2；本仓库不使用 context-mode 作为插件名。详见 [NOTICE.md](NOTICE.md)。
+>
+> 本仓库采用 [MIT License](LICENSE)，版权人 tao1213213，年份 2026。
 
 ## 目录
 
@@ -30,4 +32,4 @@
 
 ## 同步状态
 
-本地 Git 初始提交已完成；未 push、未建 PR、未创建远程仓库。目标仓库需用户从已连接 GitHub 账号的候选仓库中选择。
+同步目标为 `tao1213213/quiet-output-kit`（public）；不创建 PR，不修改其他仓库。
