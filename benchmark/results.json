@@ -1,0 +1,51 @@
+{
+  "generatedAt": "2026-12-13T13:22:02.189Z",
+  "nodeVersion": "v24.21.0",
+  "platform": "win32",
+  "methodology": "rawBytes 为不经插件直接运行/抓取的 UTF-8 字节数；summaryBytes 为 MCP tools/call 返回 content[0].text 的 UTF-8 字节数；retrievalBytes 为一次 search_index 返回 content[0].text 的 UTF-8 字节数；combinedBytes = summaryBytes + retrievalBytes。",
+  "scenarios": [
+    {
+      "name": "批量读取 8 个大文件",
+      "rawBytes": 3198288,
+      "summaryBytes": 1330,
+      "retrievalBytes": 2681,
+      "combinedBytes": 4011,
+      "summarySavingsPct": 99.96,
+      "combinedSavingsPct": 99.87,
+      "contentId": "c7",
+      "query": "FILE-06 RECORD-00003210",
+      "files": 8,
+      "linesPerFile": 4000,
+      "elapsedMs": 237
+    },
+    {
+      "name": "运行输出 5000 行的命令",
+      "rawBytes": 482170,
+      "summaryBytes": 1154,
+      "retrievalBytes": 761,
+      "combinedBytes": 1915,
+      "summarySavingsPct": 99.76,
+      "combinedSavingsPct": 99.6,
+      "contentId": "c8",
+      "query": "step=4321",
+      "outputLines": 5000,
+      "elapsedMs": 124
+    },
+    {
+      "name": "抓取长网页",
+      "rawBytes": 474423,
+      "summaryBytes": 1089,
+      "retrievalBytes": 644,
+      "combinedBytes": 1733,
+      "summarySavingsPct": 99.77,
+      "combinedSavingsPct": 99.63,
+      "contentId": "c9",
+      "query": "Context Mode",
+      "url": "https://github.com/mksglu/context-mode",
+      "httpStatus": 200,
+      "contentType": "text/html; charset=utf-8",
+      "fetchedBytesByTool": 474424,
+      "elapsedMs": 5147
+    }
+  ]
+}

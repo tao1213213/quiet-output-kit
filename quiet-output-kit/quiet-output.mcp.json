@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "mcpServers": {
+    "quiet-output": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "./server.mjs"
+      ],
+      "description": "本地执行、网页抓取与 SQLite FTS5 检索；仅抓取工具主动联网。",
+      "timeout": 120000
+    }
+  }
+}

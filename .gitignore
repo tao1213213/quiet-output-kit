@@ -1,0 +1,7 @@
+.test-data/
+.validation/
+benchmark/data/
+benchmark/index/
+quiet-output-kit.zip
+*.sqlite
+*.sqlite-*

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "name": "quiet-output-kit",
+  "displayName": "静默输出工具箱",
+  "version": "0.1.0",
+  "description": "把大命令输出与网页正文存入本机 SQLite 全文索引，只向对话返回摘要和按需检索片段。",
+  "author": "Independent implementation",
+  "icon": "icon.png",
+  "category": "Productivity",
+  "exampleQueries": [
+    "运行这个批量检查，只返回摘要，细节按需检索",
+    "抓取这个网页正文并建立本地索引",
+    "检索上次命令输出里的错误片段"
+  ],
+  "apps": [],
+  "mcpServers": [
+    "quiet-output.mcp.json"
+  ],
+  "skills": [
+    "skills/quiet-output/SKILL.md"
+  ]
+}
