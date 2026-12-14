@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -52,7 +51,6 @@ async function call(name, args) {
   return result.structuredContent;
 }
 
-let httpServer;
 try {
   const init = await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "selftest", version: "1" } });
   assert.equal(init.serverInfo.name, "quiet-output-kit");
@@ -102,22 +100,21 @@ try {
   assert.equal(capped.byteCount, 1024);
   console.log("PASS output cap: truncated=true bytes=" + capped.byteCount);
 
-  httpServer = createServer((_req, res) => {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end("<!doctype html><html><head><title>Selftest Page</title></head><body><h1>Fetch Token</h1><p>fetch-selftest-token body</p><script>bad()</script></body></html>");
+  const fetched = await call("fetch_and_index", {
+    projectRoot,
+    url: "https://raw.githubusercontent.com/mksglu/context-mode/main/README.md",
+    maxBytes: 2 * 1024 * 1024,
+    timeoutMs: 30000
   });
-  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
-  const port = httpServer.address().port;
-  const fetched = await call("fetch_and_index", { projectRoot, url: "http://127.0.0.1:" + port + "/", maxBytes: 4096 });
   assert.equal(fetched.httpStatus, 200);
-  assert.equal(fetched.title, "Selftest Page");
-  assert.match(fetched.preview.text, /fetch-selftest-token/);
-  assert.doesNotMatch(fetched.preview.text, /bad\(\)/);
+  assert.equal(fetched.truncated, false);
+  assert.ok(fetched.byteCount > 10000);
+  assert.match(fetched.preview.text, /Context Mode/);
   console.log("PASS fetch_and_index: status=200 bytes=" + fetched.byteCount + " contentId=" + fetched.contentId);
 
-  const fetchFound = await call("search_index", { projectRoot, query: "fetch-selftest-token", contentId: fetched.contentId });
+  const fetchFound = await call("search_index", { projectRoot, query: "Context Mode", contentId: fetched.contentId });
   assert.equal(fetchFound.count, 1);
-  assert.match(fetchFound.results[0].snippet, /fetch-selftest-token/);
+  assert.match(fetchFound.results[0].snippet, /context-mode/i);
   console.log("PASS fetch search: " + fetchFound.results[0].snippet);
 
   const dbFiles = [];
@@ -128,7 +125,6 @@ try {
   console.log("PASS SQLite FTS5 file: " + join(home, dbFiles[0]));
   console.log("SELFTEST OK: execute -> index -> search, timeout, cap, fetch -> index -> search");
 } finally {
-  if (httpServer) await new Promise((resolve) => httpServer.close(resolve));
   child.stdin.end();
   child.kill();
 }

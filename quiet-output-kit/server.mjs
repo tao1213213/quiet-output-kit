@@ -1,5 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,6 +17,13 @@ const DEFAULT_OUTPUT_BYTES = 1024 * 1024;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_FETCH_BYTES = 10 * 1024 * 1024;
+const MAX_FETCH_TIMEOUT_MS = 60_000;
+const MAX_REDIRECTS = 5;
+const DEFAULT_DENY_HOSTS = [
+  "localhost", ".localhost", ".local", ".internal",
+  "metadata.google.internal", "metadata", "instance-data",
+  "169.254.169.254", "100.100.100.200", "192.0.0.192", "fd00:ec2::254"
+];
 
 function boundedNumber(value, fallback, maximum) {
   if (value === undefined) return fallback;
@@ -202,55 +213,265 @@ function htmlToText(html) {
   return { title, text };
 }
 
+function ipv4Number(ip) {
+  const parts = ip.split(".").map(Number);
+  return ((parts[0] * 256 + parts[1]) * 256 + parts[2]) * 256 + parts[3];
+}
+
+function inCidr4(ip, base, prefix) {
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return ((ipv4Number(ip) & mask) >>> 0) === ((ipv4Number(base) & mask) >>> 0);
+}
+
+function expandEmbeddedIpv4(ip) {
+  const colon = ip.lastIndexOf(":");
+  if (colon < 0) return ip;
+  const tail = ip.slice(colon + 1);
+  if (isIP(tail) !== 4) return ip;
+  const value = ipv4Number(tail);
+  return ip.slice(0, colon + 1) + ((value >>> 16) & 0xffff).toString(16) + ":" + (value & 0xffff).toString(16);
+}
+
+function ipv6Words(ip) {
+  ip = expandEmbeddedIpv4(ip.split("%")[0]);
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && left.length + right.length >= 8) return null;
+  const words = [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+  if (words.length !== 8 || words.some((word) => !/^[0-9a-f]{1,4}$/i.test(word))) return null;
+  return words.map((word) => parseInt(word, 16));
+}
+
+function inCidr6(words, base, prefix) {
+  for (let i = 0; i < 8; i++) {
+    const bits = Math.min(8, prefix - i * 8);
+    if (bits <= 0) break;
+    const mask = bits === 8 ? 0xff : (0xff << (8 - bits)) & 0xff;
+    if (((words[i] & mask) & 0xff) !== ((base[i] & mask) & 0xff)) return false;
+  }
+  return true;
+}
+
+function assertPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const blocked = [
+      ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+      ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+      ["192.168.0.0", 16], ["198.51.100.0", 24], ["203.0.113.0", 24],
+      ["224.0.0.0", 4], ["240.0.0.0", 4]
+    ];
+    if (blocked.some(([base, prefix]) => inCidr4(address, base, prefix))) {
+      throw new Error("BLOCKED_ADDRESS: private or reserved address " + address);
+    }
+    return;
+  }
+  if (family === 6) {
+    const words = ipv6Words(address);
+    if (!words) throw new Error("BLOCKED_ADDRESS: invalid IPv6 address " + address);
+    if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+      const ipv4 = [words[6] >>> 8, words[6] & 0xff, words[7] >>> 8, words[7] & 0xff].join(".");
+      assertPublicAddress(ipv4);
+      return;
+    }
+    const blocked = [
+      [[0, 0, 0, 0, 0, 0, 0, 0], 128],
+      [[0, 0, 0, 0, 0, 0, 0, 1], 128],
+      [[0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96],
+      [[0x100, 0, 0, 0, 0, 0, 0, 0], 64],
+      [[0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32],
+      [[0x2001, 2, 0, 0, 0, 0, 0, 0], 48],
+      [[0x2001, 0x10, 0, 0, 0, 0, 0, 0], 28],
+      [[0xfc00, 0, 0, 0, 0, 0, 0, 0], 7],
+      [[0xfe80, 0, 0, 0, 0, 0, 0, 0], 10],
+      [[0xff00, 0, 0, 0, 0, 0, 0, 0], 8]
+    ];
+    if (blocked.some(([base, prefix]) => inCidr6(words, base, prefix))) {
+      throw new Error("BLOCKED_ADDRESS: private or reserved address " + address);
+    }
+    return;
+  }
+  throw new Error("BLOCKED_ADDRESS: not an IP address " + address);
+}
+
+function normalizeHostList(value, name) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 100 || value.some((item) => typeof item !== "string" || item.length > 253 || !item.trim())) {
+    throw new Error(name + " must be an array of at most 100 hostnames");
+  }
+  return value.map((item) => item.trim().toLowerCase());
+}
+
+function hostMatches(hostname, pattern) {
+  return pattern.startsWith(".") ? hostname === pattern.slice(1) || hostname.endsWith(pattern) : hostname === pattern;
+}
+
+export async function validateUrlPolicy(rawUrl, options = {}) {
+  let url;
+  try { url = new URL(rawUrl); } catch { throw new Error("BLOCKED_URL: url must be absolute HTTP(S)"); }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("BLOCKED_URL: only HTTP(S) URLs are allowed");
+  if (url.username || url.password) throw new Error("BLOCKED_URL: credentials in URL are not allowed");
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const allowHosts = normalizeHostList(options.allowHosts, "allowHosts");
+  const denyHosts = [...DEFAULT_DENY_HOSTS, ...normalizeHostList(options.denyHosts, "denyHosts")];
+  if (allowHosts.length > 0 && !allowHosts.some((pattern) => hostMatches(hostname, pattern))) {
+    throw new Error("BLOCKED_HOST: hostname not in allowHosts: " + hostname);
+  }
+  if (denyHosts.some((pattern) => hostMatches(hostname, pattern))) {
+    throw new Error("BLOCKED_HOST: hostname in denyHosts: " + hostname);
+  }
+  if (isIP(hostname)) {
+    assertPublicAddress(hostname);
+    return url;
+  }
+  let addresses;
+  try { addresses = await dnsLookup(hostname, { all: true, verbatim: true }); }
+  catch { throw new Error("DNS_LOOKUP_FAILED: " + hostname); }
+  if (addresses.length === 0) throw new Error("DNS_LOOKUP_FAILED: " + hostname);
+  for (const entry of addresses) assertPublicAddress(entry.address);
+  return url;
+}
+
+function requestOnce(url, signal) {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const req = transport(url, {
+      method: "GET",
+      signal,
+      headers: {
+        "user-agent": "quiet-output-kit/0.1.0",
+        accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml,text/xml"
+      },
+      lookup: (hostname, options, callback) => {
+        if (typeof options === "function") { callback = options; options = {}; }
+        dnsLookup(hostname, { all: true, verbatim: true }).then((addresses) => {
+          try {
+            if (addresses.length === 0) throw new Error("DNS_LOOKUP_FAILED: " + hostname);
+            for (const entry of addresses) assertPublicAddress(entry.address);
+            if (options && options.all) callback(null, addresses);
+            else {
+              const selected = addresses[0];
+              callback(null, selected.address, selected.family);
+            }
+          } catch (error) { callback(error); }
+        }).catch(callback);
+      }
+    }, (response) => resolve(response));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+export function readLimitedResponse(response, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(response.headers["content-length"] || 0);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      response.resume();
+      reject(new Error("RESPONSE_TOO_LARGE: content-length " + declared + " exceeds " + maxBytes));
+      return;
+    }
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    response.on("data", (chunk) => {
+      if (settled) return;
+      if (bytes + chunk.length > maxBytes) {
+        settled = true;
+        response.destroy();
+        reject(new Error("RESPONSE_TOO_LARGE: response exceeds " + maxBytes + " bytes"));
+        return;
+      }
+      chunks.push(chunk);
+      bytes += chunk.length;
+    });
+    response.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    response.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+  });
+}
+
+export function resolveRedirect(current, location) {
+  if (!location) throw new Error("REDIRECT_MISSING: redirect has no location");
+  const next = new URL(location, current);
+  if (current.protocol === "https:" && next.protocol !== "https:") throw new Error("REDIRECT_DOWNGRADE: HTTPS to HTTP is not allowed");
+  return next;
+}
+
+export async function safeFetch(rawUrl, options = {}) {
+  const maxBytes = boundedNumber(options.maxBytes, DEFAULT_FETCH_BYTES, MAX_FETCH_BYTES);
+  const timeoutMs = boundedNumber(options.timeoutMs, 30_000, MAX_FETCH_TIMEOUT_MS);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("FETCH_TIMEOUT")), timeoutMs);
+  let current = new URL(rawUrl);
+  try {
+    for (let hop = 0; ; hop++) {
+      current = await validateUrlPolicy(current.href, options);
+      const response = await requestOnce(current, controller.signal);
+      if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+        const location = response.headers.location;
+        response.resume();
+        if (hop >= MAX_REDIRECTS) throw new Error("REDIRECT_LIMIT: more than " + MAX_REDIRECTS + " redirects");
+        current = resolveRedirect(current, location);
+        continue;
+      }
+      if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
+        response.resume();
+        throw new Error("HTTP " + response.statusCode);
+      }
+      const contentType = response.headers["content-type"] || "";
+      if (!/^(text\/|application\/(json|xml|xhtml\+xml|javascript|x-www-form-urlencoded))/i.test(contentType)) {
+        response.resume();
+        throw new Error("unsupported content-type: " + contentType);
+      }
+      const body = await readLimitedResponse(response, maxBytes);
+      return { url: current.href, status: response.statusCode, contentType, body };
+    }
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("FETCH_TIMEOUT: exceeded " + timeoutMs + " ms");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAndIndex(input) {
   let url;
   try { url = new URL(input.url); } catch { throw new Error("url must be absolute HTTP(S)"); }
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("only HTTP(S) URLs are allowed");
   const maxBytes = boundedNumber(input.maxBytes, DEFAULT_FETCH_BYTES, MAX_FETCH_BYTES);
+  const timeoutMs = boundedNumber(input.timeoutMs, 30_000, MAX_FETCH_TIMEOUT_MS);
   const projectRoot = projectPath(input.projectRoot);
-  const response = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000),
-    headers: { "user-agent": "quiet-output-kit/0.1.0", accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml,text/xml" }
+  const response = await safeFetch(url.href, {
+    maxBytes,
+    timeoutMs,
+    allowHosts: input.allowHosts,
+    denyHosts: input.denyHosts
   });
-  if (!response.ok) throw new Error("HTTP " + response.status + " " + response.statusText);
-  const contentType = response.headers.get("content-type") || "";
-  if (!/^(text\/|application\/(json|xml|xhtml\+xml|javascript|x-www-form-urlencoded))/i.test(contentType)) {
-    throw new Error("unsupported content-type: " + contentType);
-  }
-  if (!response.body) throw new Error("response has no body");
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
-  let truncated = false;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const remaining = maxBytes - bytes;
-    if (value.length >= remaining) {
-      if (remaining > 0) chunks.push(value.subarray(0, remaining));
-      bytes = maxBytes;
-      truncated = true;
-      await reader.cancel();
-      break;
-    }
-    chunks.push(value);
-    bytes += value.length;
-  }
-  const raw = Buffer.concat(chunks).toString("utf8");
-  const converted = /html|xhtml/i.test(contentType) ? htmlToText(raw) : { title: "", text: raw };
-  const stored = withDatabase(projectRoot, (db) => storeContent(db, "fetch", url.href, bytes, converted.text));
+  const raw = response.body.toString("utf8");
+  const converted = /html|xhtml/i.test(response.contentType) ? htmlToText(raw) : { title: "", text: raw };
+  const stored = withDatabase(projectRoot, (db) => storeContent(db, "fetch", url.href, response.body.length, converted.text));
   return {
     ...stored,
     kind: "fetch",
     projectRoot,
     url: url.href,
+    finalUrl: response.url,
     httpStatus: response.status,
-    contentType,
+    contentType: response.contentType,
     title: converted.title,
-    truncated,
-    byteCount: bytes,
+    truncated: false,
+    byteCount: response.body.length,
     outputLimitBytes: maxBytes,
+    timeoutMs,
     preview: preview(converted.text)
   };
 }
@@ -294,7 +515,10 @@ const tools = [
       properties: {
         url: { type: "string", description: "HTTP(S) 地址" },
         projectRoot: { type: "string", description: "当前项目绝对路径，用于分库" },
-        maxBytes: { type: "integer", minimum: 1, maximum: MAX_FETCH_BYTES }
+        maxBytes: { type: "integer", minimum: 1, maximum: MAX_FETCH_BYTES },
+        timeoutMs: { type: "integer", minimum: 1, maximum: MAX_FETCH_TIMEOUT_MS },
+        allowHosts: { type: "array", items: { type: "string" }, maxItems: 100, description: "可选：只允许这些主机；空数组表示不限制" },
+        denyHosts: { type: "array", items: { type: "string" }, maxItems: 100, description: "可选：额外拒绝这些主机；以点开头时匹配子域" }
       }
     }
   }
@@ -319,7 +543,7 @@ async function handle(message) {
       return { ...base, result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "quiet-output-kit", version: "0.1.0" },
+        serverInfo: { name: "quiet-output-kit", version: "0.2.0" },
         instructions: "大输出先执行并索引，再按关键词检索；只有 fetch_and_index 会主动联网。"
       } };
     }

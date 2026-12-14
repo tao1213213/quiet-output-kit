@@ -7,7 +7,7 @@ description: 当命令、批量文件读取或网页抓取可能产生大量输�
 
 ## 何时使用
 
-预计输出会很长的本地命令、批量读文件、构建/测试日志、网页正文抓取，优先使用本插件的 MCP 工具。不要先把完整输出读进对话再自行压缩。
+预计输出会很长的本地命令、批量读文件、构建/测试日志、网页正文抓取，必须主动使用本插件的 MCP 工具。MiniMax Code 的 PostToolUse 钩子只能追加上下文，不能替换工具结果，因此本插件不会自动拦截大输出；不要先把完整输出读进对话再自行压缩。
 
 - `execute_and_index`：执行可信 JavaScript，把 stdout/stderr 合并索引进本机 SQLite，只返回退出码、字节数、预览和内容编号。
 - `search_index`：按关键词检索当前项目已索引内容，返回少量相关片段。
@@ -25,10 +25,11 @@ description: 当命令、批量文件读取或网页抓取可能产生大量输�
 
 - `execute_and_index`：`script` 必填；`projectRoot`、`cwd`、`timeoutMs`、`maxOutputBytes` 可选。超时与输出均有硬上限。
 - `search_index`：`query`、`projectRoot` 必填；`limit` 建议 1–5；可用 `contentId` 缩小范围。
-- `fetch_and_index`：`url`、`projectRoot` 必填；只接受 HTTP(S)，正文有字节上限。
+- `fetch_and_index`：`url`、`projectRoot` 必填；只接受 HTTP(S)，默认拒绝回环、私网、链路本地和云元数据地址。可用 `allowHosts` 限定主机、`denyHosts` 增加拒绝项；`timeoutMs` 默认 30000，硬上限 60000；正文超限会拒绝而不是截断入库。
 
 ## 边界
 
 - 索引位于用户目录下 `.quiet-output-kit/projects/`，每个项目一个 SQLite 文件；文件内容是明文，不要索引密钥或不必要的敏感数据。
 - 本插件不是沙箱。执行工具继承当前用户权限，脚本仍可能读写文件或联网；只执行可信脚本。
-- 不自动改写其他工具输出，不提供 Gateway、托管服务、统计面板或多语言运行时。
+- 不自动改写其他工具输出：MiniMax Code 宿主不支持 PostToolUse 替换工具结果，只能追加 `additionalContext`。本插件因此达不到原版 context-mode 的自动拦截效果，必须由 Agent 按本 Skill 主动调用。
+- 不提供 Gateway、托管服务、统计面板或多语言运行时。

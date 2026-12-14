@@ -1,5 +1,7 @@
 .test-data/
 .validation/
+.upstream/
+backups/
 benchmark/data/
 benchmark/index/
 quiet-output-kit.zip

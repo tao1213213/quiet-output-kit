@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "quiet-output-kit",
   "displayName": "静默输出工具箱",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "把大命令输出与网页正文存入本机 SQLite 全文索引，只向对话返回摘要和按需检索片段。",
   "author": "Independent implementation",
   "icon": "icon.png",
