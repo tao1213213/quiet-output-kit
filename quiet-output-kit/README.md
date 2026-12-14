@@ -11,6 +11,8 @@
 | `execute_and_index` | 执行 JavaScript，索引 stdout/stderr，返回摘要 | 服务本身不联网；脚本拥有当前用户权限 |
 | `search_index` | 在当前项目的 FTS5 索引中检索片段 | 否 |
 | `fetch_and_index` | 抓取 HTTP(S) 正文、转文本、索引并返回摘要 | 是，仅显式调用时 |
+| `index_path` | 只读索引项目内文件或递归目录，跳过二进制/符号链接/超预算内容 | 否 |
+| `batch_execute` | 多 JavaScript 片段顺序执行，共用总超时/总预算，合并索引后多关键词检索 | 服务本身不联网；脚本拥有当前用户权限 |
 
 零第三方 npm 依赖，只使用 Node.js 内置模块：`node:child_process`、`node:sqlite`、`node:fs`、`node:http` 等。要求 Node.js 24（本机验证 v24.21.0）。
 
@@ -26,6 +28,8 @@ SQLite 保存内容编号、类型、来源、时间、字节数和正文；FTS5
 
 ```powershell
 node test.mjs
+node features-test.mjs
+node security-test.mjs
 ```
 
 自测通过真实 stdio MCP 握手调用三个工具，覆盖执行→索引→检索、超时、输出截断和本地 HTTP 抓取→索引→检索。测试数据写入当前工作区父目录的 `.test-data/`，不会写入 MiniMax Code 配置。
@@ -52,5 +56,7 @@ node test.mjs
 - 执行默认超时 30 秒、输出上限 1 MiB；硬上限分别为 120 秒和 8 MiB。截断后只索引已收到的前缀，不保证完整。
 - 网页抓取默认上限 2 MiB，硬上限 10 MiB；超限拒绝而非截断入库。默认拒绝回环、私网、链路本地和云元数据地址，重定向会重新校验；只做轻量 HTML 转文本，不执行 JavaScript，不保证还原复杂页面排版。
 - MiniMax Code 的 PostToolUse 只能追加 `additionalContext`，不能替换工具结果；本插件因此需要 Agent 按 Skill 主动调用，达不到原版 context-mode 的自动后置拦截效果。
+- `index_path` 只读且默认不跟随符号链接；跳过 `.git`、`node_modules`、二进制和无效 UTF-8。不支持 `.gitignore` 规则、Markdown 分块或 HTML raw 双存。
+- `batch_execute` 只支持 JavaScript，按顺序执行；不支持原版 shell/Python 多语言、后台任务或 500MB 摄入预算。
 - FTS5 查询按字面短语处理；不支持同义词、向量检索或跨项目联合检索。
 - 官方公开校验器只证明 Plugin V1 格式通过；不等于 Marketplace 审核、上架或当前客户端已安装。

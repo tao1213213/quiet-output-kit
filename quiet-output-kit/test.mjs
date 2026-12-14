@@ -57,8 +57,8 @@ try {
   console.log("PASS initialize: quiet-output-kit " + init.serverInfo.version);
 
   const listed = await request("tools/list", {});
-  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["execute_and_index", "fetch_and_index", "search_index"]);
-  console.log("PASS tools/list: execute_and_index, search_index, fetch_and_index");
+  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["batch_execute", "execute_and_index", "fetch_and_index", "index_path", "search_index"]);
+  console.log("PASS tools/list: execute_and_index, search_index, fetch_and_index, index_path, batch_execute");
 
   const source = readFileSync(join(pluginRoot, "server.mjs"), "utf8");
   for (const match of source.matchAll(/from\s+["']([^"']+)["']/g)) assert.ok(match[1].startsWith("node:"), "non-builtin import: " + match[1]);

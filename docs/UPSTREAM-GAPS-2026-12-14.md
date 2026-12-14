@@ -2,14 +2,14 @@
 
 核对基线：`mksglu/context-mode` commit `505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef`，npm 包 2.2.17。只读阅读官方 README、docs、源码，并在事项目录隔离安装后实跑 MCP 与 Hook。
 
-本轮结论：共识别 19 项差距。URL SSRF 防护已在本轮补齐；MiniMax `PostToolUse` 不能替换工具结果，因此原版式自动后置拦截达不到。其余项未在本轮扩范围实现。
+本轮结论：共识别 19 项差距。URL SSRF 防护、文件/目录索引、batch 已补齐；MiniMax `PostToolUse` 不能替换工具结果，因此原版式自动后置拦截达不到。其余项未在本轮扩范围实现。
 
 | # | 能力点 | 原版行为 | quiet-output-kit 现状 | 分类 | 来源 |
 |---|---|---|---|---|---|
 | 1 | 多语言执行 | shell、PowerShell、JS、TS、Python、任意 PATH 运行时 | 仅 JavaScript | 能补 | [execute.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/execute.ts) |
 | 2 | 后台任务 | `background:true` 分离启动并返回 PID | 无 | 能补 | [execute.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/execute.ts) |
-| 3 | 文件/目录/URL/raw content 索引 | `ctx_index` 支持文件、目录、文本、URL；跳过二进制；HTML 文本与 raw 双存 | 仅执行输出和 URL 正文；文件只能间接用 JS 打印 | 能补 | [index.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/index.ts) |
-| 4 | batch | 多命令统一 deadline、合并索引、多查询、去重、每查询预算、500MB 摄入上限 | 无 | 能补 | [batch.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/batch.ts) |
+| 3 | 文件/目录/URL/raw content 索引 | `ctx_index` 支持文件、目录、文本、URL；跳过二进制；HTML 文本与 raw 双存 | 已补 `index_path`：项目内单文件/递归目录、只读、跳过二进制/符号链接、单文件与总量/文件数上限；URL 仍由 `fetch_and_index` 负责 | 能补（本轮已完成；raw content、HTML raw 双存、`.gitignore` 未做） | [index.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/index.ts) |
+| 4 | batch | 多命令统一 deadline、合并索引、多查询、去重、每查询预算、500MB 摄入上限 | 已补 `batch_execute`：JavaScript 片段顺序执行、总超时、单命令/总摄入预算、合并索引、多查询、片段去重 | 能补（本轮已完成；仅 JS、默认总预算 8MiB/硬上限 32MiB，无 500MB） | [batch.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/batch.ts) |
 | 5 | 检索范围与排序 | 多查询；session/worktree/project；source/offset/sort/after；Porter+trigram BM25、RRF、timeline、拼写纠错 | 单查询、当前项目或 contentId、字面短语 BM25 | 能补 | [search.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/tools/search.ts) |
 | 6 | 分块与摘要预算 | 最大 4KiB 块；Markdown 标题路径；16KiB 回复上限；5 命中；800B/代码块 2KiB 摘要；超限先全文索引 | 整文一列；前 8 行/1200 字预览；截断后尾部丢失 | 能补 | [constants.ts](https://raw.githubusercontent.com/mksglu/context-mode/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/src/core/contracts/constants.ts) |
 | 7 | 会话日志与显式恢复 | journal 记录 prompt/tool/error/cost/decision；`ctx_resume` 返回 ≤2KiB 状态或按 seq 读整行 | 无 session/event/resume | 能补 | [06-tools-session.md](https://github.com/mksglu/context-mode/blob/505a9f5d55343e9fd172a3a7fc12c47f5b5ca6ef/docs/architecture/modules/06-tools-session.md) |
@@ -33,4 +33,16 @@
 
 ## 本轮未扩范围实现
 
-多语言、后台任务、文件/目录索引、batch、高级检索、分块预算、会话恢复、统计、诊断、清除、进程树、记忆文件、失败补偿和性能预算均未在本轮实现。
+文件/目录索引与 batch 已在本轮实现。仍未实现：多语言、后台任务、高级检索、分块预算、会话恢复、统计、诊断、清除、进程树、记忆文件、失败补偿和性能预算。
+
+## 本轮实际做到与未做
+
+### `index_path`
+
+- 做到：项目内单文件、递归目录、只读入库、按文件独立 `contentId`、二进制/无效 UTF-8 跳过、默认不跟随符号链接、越界路径拒绝、单文件/总字节/文件数上限、跳过 `.git` 与 `node_modules`。
+- 未做：原版 `.gitignore` 解析、Markdown 4KiB 分块、HTML raw 双存、raw content 输入、目录遍历总耗时硬上限。
+
+### `batch_execute`
+
+- 做到：1–20 个 JavaScript 片段顺序执行、整个 batch 一个 deadline、单命令与合并总字节预算、合并索注入一条内容、1–10 个关键词一次检索、相同 snippet 去重、超时/预算后后续命令标记 `notRun`。
+- 未做：原版 shell/Python 多语言、后台任务、500MB 摄入上限、原版 16KiB 回复预算与每查询字节份额、RRF/trigram 检索。

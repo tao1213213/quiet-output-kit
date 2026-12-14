@@ -4,9 +4,9 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { mkdirSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -19,6 +19,16 @@ const DEFAULT_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_FETCH_BYTES = 10 * 1024 * 1024;
 const MAX_FETCH_TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 5;
+const DEFAULT_INDEX_FILE_BYTES = 1024 * 1024;
+const MAX_INDEX_FILE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_INDEX_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_INDEX_TOTAL_BYTES = 64 * 1024 * 1024;
+const DEFAULT_INDEX_FILES = 1000;
+const MAX_INDEX_FILES = 5000;
+const DEFAULT_BATCH_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_BATCH_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_BATCH_COMMANDS = 20;
+const MAX_BATCH_QUERIES = 10;
 const DEFAULT_DENY_HOSTS = [
   "localhost", ".localhost", ".local", ".internal",
   "metadata.google.internal", "metadata", "instance-data",
@@ -95,17 +105,14 @@ function preview(text, maxLines = 8, maxChars = 1200) {
   return { text: lines.slice(0, maxChars), truncated: lines.length > maxChars || text.split(/\r?\n/).length > maxLines };
 }
 
-export async function executeAndIndex(input) {
-  if (typeof input.script !== "string" || input.script.length === 0) throw new Error("script is required");
-  if (input.script.length > 100_000) throw new Error("script exceeds 100000 characters");
-  const timeoutMs = boundedNumber(input.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-  const maxOutputBytes = boundedNumber(input.maxOutputBytes, DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
-  const projectRoot = projectPath(input.projectRoot);
-  const cwd = input.cwd ? resolve(input.cwd) : projectRoot;
-  if (!statSync(cwd).isDirectory()) throw new Error("cwd must be a directory");
+function validateScript(script) {
+  if (typeof script !== "string" || script.length === 0) throw new Error("script is required");
+  if (script.length > 100_000) throw new Error("script exceeds 100000 characters");
+}
 
-  const result = await new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, ["-e", input.script], { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+async function runScript(script, cwd, timeoutMs, maxOutputBytes) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, ["-e", script], { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const chunks = [];
     let bytes = 0;
     let truncated = false;
@@ -144,7 +151,16 @@ export async function executeAndIndex(input) {
       child.kill("SIGKILL");
     }, timeoutMs);
   });
+}
 
+export async function executeAndIndex(input) {
+  validateScript(input.script);
+  const timeoutMs = boundedNumber(input.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+  const maxOutputBytes = boundedNumber(input.maxOutputBytes, DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
+  const projectRoot = projectPath(input.projectRoot);
+  const cwd = input.cwd ? resolve(input.cwd) : projectRoot;
+  if (!statSync(cwd).isDirectory()) throw new Error("cwd must be a directory");
+  const result = await runScript(input.script, cwd, timeoutMs, maxOutputBytes);
   const stored = withDatabase(projectRoot, (db) => storeContent(db, "execute", input.script, result.bytes, result.output));
   return {
     ...stored,
@@ -160,32 +176,247 @@ export async function executeAndIndex(input) {
   };
 }
 
+function queryDatabase(db, root, query, contentId, limit) {
+  const literal = '"' + query.replaceAll('"', '""') + '"';
+  const rows = contentId
+    ? db.prepare(`
+        SELECT c.content_id AS contentId, c.kind, c.source, c.created_at AS createdAt,
+               c.byte_count AS byteCount, snippet(contents_fts, 0, '[', ']', ' … ', 36) AS snippet,
+               bm25(contents_fts) AS rank
+        FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid
+        WHERE contents_fts MATCH ? AND c.content_id = ?
+        ORDER BY rank LIMIT ?
+      `).all(literal, contentId, limit)
+    : db.prepare(`
+        SELECT c.content_id AS contentId, c.kind, c.source, c.created_at AS createdAt,
+               c.byte_count AS byteCount, snippet(contents_fts, 0, '[', ']', ' … ', 36) AS snippet,
+               bm25(contents_fts) AS rank
+        FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid
+        WHERE contents_fts MATCH ?
+        ORDER BY rank LIMIT ?
+      `).all(literal, limit);
+  return { projectRoot: root, query, count: rows.length, results: rows };
+}
+
 export function searchIndex(input) {
   if (typeof input.query !== "string" || input.query.trim() === "") throw new Error("query is required");
   if (input.query.length > 500) throw new Error("query exceeds 500 characters");
   const limit = boundedNumber(input.limit, 3, 20);
   const projectRoot = projectPath(input.projectRoot);
-  const literal = '"' + input.query.replaceAll('"', '""') + '"';
-  return withDatabase(projectRoot, (db, root) => {
-    const rows = input.contentId
-      ? db.prepare(`
-          SELECT c.content_id AS contentId, c.kind, c.source, c.created_at AS createdAt,
-                 c.byte_count AS byteCount, snippet(contents_fts, 0, '[', ']', ' … ', 36) AS snippet,
-                 bm25(contents_fts) AS rank
-          FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid
-          WHERE contents_fts MATCH ? AND c.content_id = ?
-          ORDER BY rank LIMIT ?
-        `).all(literal, input.contentId, limit)
-      : db.prepare(`
-          SELECT c.content_id AS contentId, c.kind, c.source, c.created_at AS createdAt,
-                 c.byte_count AS byteCount, snippet(contents_fts, 0, '[', ']', ' … ', 36) AS snippet,
-                 bm25(contents_fts) AS rank
-          FROM contents_fts JOIN contents c ON c.id = contents_fts.rowid
-          WHERE contents_fts MATCH ?
-          ORDER BY rank LIMIT ?
-        `).all(literal, limit);
-    return { projectRoot: root, query: input.query, count: rows.length, results: rows };
+  return withDatabase(projectRoot, (db, root) => queryDatabase(db, root, input.query, input.contentId, limit));
+}
+
+function isWithinProject(root, target) {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
+}
+
+function projectFilePath(projectRoot, rawPath, followSymlinks) {
+  const target = resolve(rawPath);
+  if (!isWithinProject(projectRoot, target)) throw new Error("PATH_OUTSIDE_PROJECT: " + rawPath);
+  let stat;
+  try { stat = lstatSync(target); }
+  catch { throw new Error("PATH_NOT_FOUND: " + rawPath); }
+  if (stat.isSymbolicLink()) {
+    if (!followSymlinks) throw new Error("SYMLINK_NOT_ALLOWED: " + rawPath);
+    const real = realpathSync(target);
+    if (!isWithinProject(projectRoot, real)) throw new Error("PATH_OUTSIDE_PROJECT: " + rawPath);
+    return real;
+  }
+  return target;
+}
+
+function decodeTextBuffer(buffer) {
+  if (buffer.includes(0)) return null;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+  catch { return null; }
+}
+
+export async function indexPath(input) {
+  if (typeof input.path !== "string" || input.path.trim() === "") throw new Error("path is required");
+  const projectRoot = projectPath(input.projectRoot);
+  const followSymlinks = input.followSymlinks === true;
+  const maxFileBytes = boundedNumber(input.maxFileBytes, DEFAULT_INDEX_FILE_BYTES, MAX_INDEX_FILE_BYTES);
+  const maxTotalBytes = boundedNumber(input.maxTotalBytes, DEFAULT_INDEX_TOTAL_BYTES, MAX_INDEX_TOTAL_BYTES);
+  const maxFiles = boundedNumber(input.maxFiles, DEFAULT_INDEX_FILES, MAX_INDEX_FILES);
+  const target = projectFilePath(projectRoot, input.path, followSymlinks);
+  const targetStat = statSync(target);
+  const contentIds = [];
+  const skipped = [];
+  const visited = new Set();
+  let indexedFiles = 0;
+  let skippedFiles = 0;
+  let totalBytes = 0;
+  let budgetReached = false;
+
+  const skip = (file, reason) => {
+    skippedFiles++;
+    if (skipped.length < 20) skipped.push({ path: file, reason });
+  };
+
+  const indexFile = (file, label) => {
+    if (indexedFiles >= maxFiles) { budgetReached = true; return false; }
+    let stat;
+    try { stat = statSync(file); }
+    catch { skip(label, "stat failed"); return true; }
+    if (!stat.isFile()) { skip(label, "not a regular file"); return true; }
+    if (stat.size > maxFileBytes) { skip(label, "file exceeds maxFileBytes"); return true; }
+    if (stat.size > maxTotalBytes - totalBytes) { skip(label, "total budget reached"); budgetReached = true; return false; }
+    let buffer;
+    try { buffer = readFileSync(file); }
+    catch { skip(label, "read failed"); return true; }
+    const text = decodeTextBuffer(buffer);
+    if (text === null) { skip(label, "binary or invalid UTF-8"); return true; }
+    const stored = withDatabase(projectRoot, (db) => storeContent(db, "file", label, buffer.length, text));
+    contentIds.push(stored.contentId);
+    indexedFiles++;
+    totalBytes += buffer.length;
+    return true;
+  };
+
+  const walk = (dir) => {
+    if (budgetReached || indexedFiles >= maxFiles) return;
+    let realDir;
+    try { realDir = realpathSync(dir); }
+    catch { skip(dir, "realpath failed"); return; }
+    if (visited.has(realDir)) { skip(dir, "symlink cycle"); return; }
+    visited.add(realDir);
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch { skip(dir, "readdir failed"); return; }
+    for (const entry of entries) {
+      if (budgetReached || indexedFiles >= maxFiles) break;
+      if (entry.name === ".git" || entry.name === "node_modules") { skip(join(dir, entry.name), "ignored directory"); continue; }
+      const full = join(dir, entry.name);
+      const label = relative(projectRoot, full).split(sep).join("/");
+      let stat;
+      try { stat = lstatSync(full); }
+      catch { skip(label, "lstat failed"); continue; }
+      if (stat.isSymbolicLink()) {
+        if (!followSymlinks) { skip(label, "symlink not followed"); continue; }
+        try {
+          const real = realpathSync(full);
+          if (!isWithinProject(projectRoot, real)) { skip(label, "symlink outside project"); continue; }
+          stat = statSync(real);
+        } catch { skip(label, "symlink target unavailable"); continue; }
+      }
+      if (stat.isDirectory()) walk(full);
+      else if (stat.isFile()) {
+        if (!indexFile(full, label)) break;
+      } else skip(label, "not a regular file");
+    }
+  };
+
+  if (targetStat.isDirectory()) walk(target);
+  else if (targetStat.isFile()) indexFile(target, relative(projectRoot, target).split(sep).join("/"));
+  else throw new Error("PATH_NOT_FILE_OR_DIRECTORY: " + input.path);
+
+  return {
+    kind: "index",
+    projectRoot,
+    path: input.path,
+    indexedFiles,
+    skippedFiles,
+    byteCount: totalBytes,
+    maxFileBytes,
+    maxTotalBytes,
+    maxFiles,
+    budgetReached,
+    followSymlinks,
+    contentIds: contentIds.slice(0, 50),
+    contentIdsTruncated: contentIds.length > 50,
+    skipped
+  };
+}
+
+export async function batchExecute(input) {
+  if (!Array.isArray(input.commands) || input.commands.length < 1 || input.commands.length > MAX_BATCH_COMMANDS) {
+    throw new Error("commands must contain 1 to " + MAX_BATCH_COMMANDS + " JavaScript snippets");
+  }
+  if (!Array.isArray(input.queries) || input.queries.length < 1 || input.queries.length > MAX_BATCH_QUERIES) {
+    throw new Error("queries must contain 1 to " + MAX_BATCH_QUERIES + " keywords");
+  }
+  input.commands.forEach(validateScript);
+  input.queries.forEach((query) => {
+    if (typeof query !== "string" || query.trim() === "") throw new Error("queries must be non-empty strings");
+    if (query.length > 500) throw new Error("query exceeds 500 characters");
   });
+  const projectRoot = projectPath(input.projectRoot);
+  const cwd = input.cwd ? resolve(input.cwd) : projectRoot;
+  if (!statSync(cwd).isDirectory()) throw new Error("cwd must be a directory");
+  const timeoutMs = boundedNumber(input.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+  const maxOutputBytes = boundedNumber(input.maxOutputBytes, DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
+  const maxTotalBytes = boundedNumber(input.maxTotalBytes, DEFAULT_BATCH_TOTAL_BYTES, MAX_BATCH_TOTAL_BYTES);
+  const deadline = Date.now() + timeoutMs;
+  const commandResults = [];
+  const blocks = [];
+  let totalBytes = 0;
+  let timedOut = false;
+  let totalTruncated = false;
+  let stopped = false;
+
+  for (let i = 0; i < input.commands.length; i++) {
+    const marker = "=== command " + (i + 1) + " ===\n";
+    const separator = blocks.length > 0 ? "\n\n" : "";
+    const overhead = Buffer.byteLength(separator + marker, "utf8");
+    const remainingBytes = maxTotalBytes - totalBytes - overhead;
+    const remainingMs = deadline - Date.now();
+    if (stopped || remainingMs <= 0 || remainingBytes <= 0) {
+      if (!stopped && remainingMs <= 0) timedOut = true;
+      if (!stopped && remainingBytes <= 0) totalTruncated = true;
+      stopped = true;
+      commandResults.push({ command: i + 1, notRun: true, reason: timedOut ? "timeout" : totalTruncated ? "total budget" : "previous command stopped" });
+      continue;
+    }
+    const cap = Math.min(maxOutputBytes, remainingBytes);
+    const result = await runScript(input.commands[i], cwd, remainingMs, cap);
+    const block = separator + marker + result.output;
+    blocks.push(block);
+    totalBytes += Buffer.byteLength(block, "utf8");
+    commandResults.push({
+      command: i + 1,
+      notRun: false,
+      exitCode: result.code,
+      signal: result.signal,
+      timedOut: result.timedOut,
+      truncated: result.truncated,
+      byteCount: result.bytes
+    });
+    if (result.timedOut) { timedOut = true; stopped = true; }
+    if (result.truncated && result.bytes >= remainingBytes) { totalTruncated = true; stopped = true; }
+  }
+
+  const body = blocks.join("");
+  const stored = withDatabase(projectRoot, (db, root) => {
+    const stored = storeContent(db, "batch", "batch:" + input.commands.length, totalBytes, body);
+    const seen = new Set();
+    const queries = input.queries.map((query) => {
+      const found = queryDatabase(db, root, query, stored.contentId, 3);
+      const results = found.results.filter((row) => {
+        if (seen.has(row.snippet)) return false;
+        seen.add(row.snippet);
+        return true;
+      });
+      return { query, count: results.length, results };
+    });
+    return { ...stored, queries };
+  });
+  return {
+    ...stored,
+    kind: "batch",
+    projectRoot,
+    commandResults,
+    commandCount: input.commands.length,
+    notRunCount: commandResults.filter((item) => item.notRun).length,
+    byteCount: totalBytes,
+    outputLimitBytes: maxTotalBytes,
+    perCommandOutputLimitBytes: maxOutputBytes,
+    timeoutMs,
+    timedOut,
+    truncated: totalTruncated || commandResults.some((item) => item.truncated),
+    totalTruncated,
+    preview: preview(body)
+  };
 }
 
 function decodeEntities(text) {
@@ -521,6 +752,39 @@ const tools = [
         denyHosts: { type: "array", items: { type: "string" }, maxItems: 100, description: "可选：额外拒绝这些主机；以点开头时匹配子域" }
       }
     }
+  },
+  {
+    name: "index_path",
+    description: "只读索引项目内的单个文件或递归目录；跳过二进制、符号链接和超预算内容，返回内容编号。",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      required: ["path", "projectRoot"],
+      properties: {
+        path: { type: "string", description: "项目内文件或目录路径" },
+        projectRoot: { type: "string", description: "当前项目绝对路径" },
+        maxFileBytes: { type: "integer", minimum: 1, maximum: MAX_INDEX_FILE_BYTES },
+        maxTotalBytes: { type: "integer", minimum: 1, maximum: MAX_INDEX_TOTAL_BYTES },
+        maxFiles: { type: "integer", minimum: 1, maximum: MAX_INDEX_FILES },
+        followSymlinks: { type: "boolean", default: false, description: "默认 false；true 时仍拒绝越出项目的链接目标" }
+      }
+    }
+  },
+  {
+    name: "batch_execute",
+    description: "按顺序执行多个 JavaScript 片段，共用总超时与总摄入预算；合并入库后一次检索多个关键词并去重。",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      required: ["commands", "queries", "projectRoot"],
+      properties: {
+        commands: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_BATCH_COMMANDS, description: "JavaScript 片段，按顺序执行" },
+        queries: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_BATCH_QUERIES, description: "合并输出上的检索词" },
+        projectRoot: { type: "string", description: "当前项目绝对路径" },
+        cwd: { type: "string", description: "子进程工作目录，默认 projectRoot" },
+        timeoutMs: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_MS, description: "整个 batch 的总超时" },
+        maxOutputBytes: { type: "integer", minimum: 1, maximum: MAX_OUTPUT_BYTES, description: "每条命令输出上限" },
+        maxTotalBytes: { type: "integer", minimum: 1, maximum: MAX_BATCH_TOTAL_BYTES, description: "合并后的总摄入上限" }
+      }
+    }
   }
 ];
 
@@ -532,6 +796,8 @@ async function dispatch(name, args) {
   if (name === "execute_and_index") return toolResult(await executeAndIndex(args || {}));
   if (name === "search_index") return toolResult(searchIndex(args || {}));
   if (name === "fetch_and_index") return toolResult(await fetchAndIndex(args || {}));
+  if (name === "index_path") return toolResult(await indexPath(args || {}));
+  if (name === "batch_execute") return toolResult(await batchExecute(args || {}));
   throw new Error("unknown tool: " + name);
 }
 
@@ -543,8 +809,8 @@ async function handle(message) {
       return { ...base, result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "quiet-output-kit", version: "0.2.0" },
-        instructions: "大输出先执行并索引，再按关键词检索；只有 fetch_and_index 会主动联网。"
+        serverInfo: { name: "quiet-output-kit", version: "0.3.0" },
+        instructions: "大输出先执行或索引，再按关键词检索；文件/目录用 index_path，多命令用 batch_execute；只有 fetch_and_index 会主动联网。"
       } };
     }
     if (message.method === "ping") return { ...base, result: {} };
